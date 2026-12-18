@@ -1,11 +1,11 @@
 ---
 name: analytics
-description: Analyze Amazon Ads and Seller Central data through WisePPC. Use when the user asks about Amazon campaign, search-term, target or ASIN performance, ACOS, ROAS, wasted spend, impression share, sales and traffic, fees, inventory, returns, brand analytics, Brand Store, A+ content, Amazon Attribution, listing or catalog health, guided runbooks (search-term negation and harvesting, bid right-sizing, budget caps, out-of-stock spend), or "where should I focus?". Prefer structured query over raw SQL.
+description: Analyze Amazon Ads, Seller Central and eBay data through WisePPC. Use when the user asks about Amazon campaign, search-term, target or ASIN performance, ACOS, ROAS, wasted spend, impression share, sales and traffic, fees, inventory, returns, brand analytics, Brand Store, A+ content, Amazon Attribution, listing or catalog health, eBay Promoted Listings, listings, traffic, orders, finances or buyer messages, guided runbooks (search-term negation and harvesting, bid right-sizing, budget caps, out-of-stock spend), or "where should I focus?". Prefer structured query over raw SQL.
 ---
 
-# Analyze Amazon Ads and seller data
+# Analyze Amazon Ads, seller and eBay data
 
-Read-only analysis of live WisePPC data. This skill never changes anything in Amazon: when analysis points at a concrete action, switch to the `mutations` skill.
+Read-only analysis of live WisePPC data. This skill never changes anything in Amazon or eBay: when analysis points at a concrete action, switch to the `mutations` skill.
 
 ## Before you start
 
@@ -15,7 +15,7 @@ Read-only analysis of live WisePPC data. This skill never changes anything in Am
 
 ## Prefer structured `query`
 
-Use `query` with `describe(kind="datasets")`; use `run_sql` (raw SQL) only for what `query` cannot express. A rejected `query` returns the legal vocabulary so you can correct it.
+Use `query` with `describe(kind="datasets")`; use `run_sql` (raw SQL) only for what `query` cannot express. A rejected `query` returns the legal vocabulary so you can correct it. `describe(search="...")` finds fields, datasets, tables, operations and runbooks by keyword.
 
 1. **`describe(kind="datasets")` with no `id`**: the index of datasets (id, domain, grain; a snapshot dataset has no time series). Families:
    - **Ads performance:** `ads_performance`, `searchterm` (customer search terms), `product_performance`, `conversion_performance`
@@ -24,11 +24,12 @@ Use `query` with `describe(kind="datasets")`; use `run_sql` (raw SQL) only for w
    - **Ads products:** `product_selector`, `product_selector_history`
    - **Brand health and Brand Store:** `amazon_brand_metrics*`, `amazon_brand_store*`, where the account has them
    - **Seller:** `sales_traffic`, `economics`, `transaction_ledger`, `consolidated_inventory`, `listing_item`, `cogs`, `fba_returns`, `monthly_storage_fees`, `long_term_storage_fees`, `reimbursements`, `customer_review_topics`, `search_term_results`, and Brand Analytics (`brand_search_query`, `brand_search_catalog`, `brand_market_basket`, `brand_repeat_purchase`)
+   - **eBay** (`describe(kind="datasets", category="ebay")`): Promoted Listings (`ebay_campaigns`, `ebay_campaign_performance`, `ebay_ad_performance`, `ebay_keyword_performance`, `ebay_search_query_performance`), listings and traffic (`ebay_listings`, `ebay_traffic`, `ebay_listing_traffic`), orders (`ebay_orders`, `ebay_order_line_items`), finances (`ebay_finance_transactions`, `ebay_payouts`), post-order (`ebay_returns`, `ebay_cancellations`, `ebay_cases`) and buyer messages
 
    The live index is the authority; trust it over this list.
 2. **`describe(kind="datasets")` with the chosen dataset's `id`**: metrics, segments (dimensions), grain, time coverage, filter operators and gotchas. `expand` returns full entries for named fields; `detail: "full"` returns everything. Segments are breakdowns that fan rows out; attributes only label rows at the existing grain.
 3. **`query`** with:
-   - `dataset`, plus the account's `target` from `get_session_context(section="accounts")`: an Ads profile's `target` for Ads datasets, a seller marketplace's (`seller_accounts[].targets`) for seller datasets
+   - `dataset`, plus the account's `target` from `get_session_context(section="accounts")`: an Ads profile's `target` for Ads datasets, a seller marketplace's (`seller_accounts[].targets`) for seller datasets, an eBay account's (`ebay_accounts`) for eBay datasets
    - `time_range`: required `{start, end}` as ISO dates, clamped to the available data
    - `metrics` (for example `impressions`, `clicks`, `sales`, `acos`; ratios are computed after aggregation, never average them yourself) and `dimensions` (for example `campaign_name`, `asin`)
    - `granularity`: `total` (default), `daily`, `weekly` or `monthly`
@@ -43,7 +44,7 @@ Use `query` with `describe(kind="datasets")`; use `run_sql` (raw SQL) only for w
 - Snapshot datasets (current settings, `listing_item`, `cogs`) have no time series; entity datasets hide archived rows by default and say so.
 - Impression-share and Brand Analytics metrics are averages or latest values, never sums.
 - `report_status` of `NOT_STARTED` does not mean there is no data: check coverage in `describe(kind="datasets")`.
-- Money is in the profile's native currency (USD, GBP, CAD, and so on). Do not convert or mix currencies across profiles.
+- Money is in the profile's or marketplace's native currency (USD, GBP, CAD, and so on). Do not convert or mix currencies across profiles or marketplaces.
 
 ### Raw SQL (`run_sql`)
 
@@ -67,7 +68,7 @@ Raw SQL is an ordinary read: a new connection already has it, so you do not need
 ## Brand Store, A+ content and Attribution
 
 - **Brand Store traffic**: `describe(kind="datasets")` for `amazon_brand_store*` (page views, visits, sources, ASINs). To read one page's content, find its id with `query` on `amazon_brand_store_page_snapshot`, then call `get_entities(entity="brand_store_page")` with the Ads `target` and the page id in `ids`. It reads a nightly snapshot of the draft, not the live page.
-- **A+ content**: `get_marketplace_data(resource="aplus_content", action=...)` with `action` `search`, `get` or `asins` and the seller account's `target`. Read-only. Some documents (for example Premium A+) have no stored body. `get_marketplace_data(resource="product_type_definitions")` returns stored Amazon category schemas.
+- **A+ content**: `get_marketplace_data(resource="aplus_content", action=...)` with `action` `search`, `get` or `asins` and the seller account's `target` reads it. Some documents (for example Premium A+) have no stored body. Changes to A+ content go through the `mutations` skill (`sp.aplus.*`). `get_marketplace_data(resource="product_type_definitions")` returns stored Amazon category schemas.
 - **Amazon Attribution**: `get_report(report="attribution_link")` with the Ads `target` lists enrolment and publishers; add an `asin` for tracked product URLs. It never enrols an advertiser.
 
 ## Runbooks

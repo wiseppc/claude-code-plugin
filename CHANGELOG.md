@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3 - 2026-12-17
+
+- eBay: the README, plugin descriptions and skills now cover eBay alongside Amazon Ads and Seller Central. Claude can analyze eBay Promoted Listings, listings, traffic, orders, finances and buyer messages, and submit Promoted Listings, listing and buyer message reply changes through WisePPC.
+- Getting started: a WisePPC account (the free 30-day trial includes MCP) with at least one Amazon Ads, Seller Central or eBay account connected. Amazon Ads is no longer described as required.
+- Changes: publishing a Brand Store page is now available and always gated (it sends the store's whole draft to Amazon's review). A+ content changes, AWD orders, Sponsored Brands creatives and the other current operations are described, many operations take a dry run (`request.preview: true`), and the README links WisePPC's full list of changes. Deleting a seller listing is always gated.
+- Tracking: `get_mutations` waits on `mutationIds` with `waitSeconds`. After a reviewer asks for changes, comment on the original change with the new one's ID.
+
 ## 0.3.2 - 2026-11-22
 
 - The skills and README now describe WisePPC's current write rules. Changes on what a connection reads are gated by default (a person approves each one), and an owner or admin can set an operation to direct or off. Rule creation, creative assets, Multi-Channel Fulfillment cancels and revisions follow the connection's permission; archiving (deleting) Ads campaigns, ad groups, ads and targets is always gated.

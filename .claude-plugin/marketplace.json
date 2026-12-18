@@ -8,7 +8,7 @@
     {
       "name": "wiseppc",
       "source": "./plugins/wiseppc",
-      "description": "Amazon Ads PPC management and Seller Central analytics in Claude Code: analyze campaigns, search terms, ASINs, listings, Brand Store and Attribution, then submit changes through WisePPC."
+      "description": "Amazon Ads, Amazon Seller Central and eBay in Claude Code: analyze campaigns, search terms, ASINs, listings, A+ content, Brand Store, Attribution and eBay Promoted Listings, then submit changes through WisePPC."
     },
     {
       "name": "wiseppc-live",
@@ -16,5 +16,5 @@
       "description": "Opt-in WisePPC build with live event notifications as a Claude Code channel. Runs a local server that signs in to WisePPC and proxies the same tools. Install it instead of wiseppc, not alongside."
     }
   ],
-  "description": "WisePPC: Amazon Ads PPC management and Seller Central analytics for Claude Code"
+  "description": "WisePPC: Amazon Ads, Amazon Seller Central and eBay for Claude Code"
 }

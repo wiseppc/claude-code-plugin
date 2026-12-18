@@ -1,24 +1,31 @@
 # WisePPC for Claude Code
 
-Amazon Ads PPC management and Seller Central analytics in Claude Code. Connect Claude Code to **WisePPC**
-(`https://mcp.wiseppc.com/mcp`) to analyze campaigns, search terms, ASINs, listings, Brand Store and
-Attribution, then submit bid, budget, keyword, campaign and creative asset changes through WisePPC, approved
-by a person or sent directly as your connection's permissions decide. The plugin provides the WisePPC MCP
+Amazon Ads, Amazon Seller Central and eBay in Claude Code. Connect Claude Code to **WisePPC**
+(`https://mcp.wiseppc.com/mcp`) to analyze campaigns, search terms, ASINs, listings, A+ content, Brand Store,
+Attribution, profit and inventory, and eBay Promoted Listings, listings, orders and buyer messages. Then submit
+changes through WisePPC: bids, budgets, keywords, campaigns, listings, A+ content, Brand Store pages and creative
+assets on Amazon, and Promoted Listings, listings and buyer message replies on eBay. A person approves each change
+or it is sent directly, as your connection's permissions decide. The plugin provides the WisePPC MCP
 tools and three skills. The standard `wiseppc` plugin does not install or run any local code; the opt-in
 `wiseppc-live` plugin runs a small local server (see "Install").
 
 ## Requirements
 
-- A **WisePPC account** with an active subscription. Sign up at [wiseppc.com](https://wiseppc.com);
-  see [wiseppc.com/mcp](https://wiseppc.com/mcp/) for the WisePPC MCP server.
-- **Amazon Ads** connected in the [WisePPC webapp](https://app.wiseppc.com), for every account type below.
+- A **WisePPC account**. Start with the free 30-day trial at [wiseppc.com](https://wiseppc.com) (no credit
+  card; MCP included). See [wiseppc.com/mcp](https://wiseppc.com/mcp/) for the WisePPC MCP server.
+- At least one account connected in the [WisePPC web app](https://app.wiseppc.com): **Amazon Ads**,
+  **Amazon Seller Central** or **eBay**. Claude reads and changes only what is connected and what your
+  connection is granted.
 - Account types:
-  - **Seller** (and **KDP** authors): Sellers who also connect **Seller Central** get seller analytics
-    (sales, traffic, economics, brand analytics); KDP authors have advertising datasets only.
-  - **Vendor** (1P): vendors have no Seller Central account, so seller analytics (sales, traffic, economics,
-    listings, A+ content) do not apply; the advertising datasets do.
+  - **Amazon Seller** (and **KDP** authors): Amazon Ads gives the advertising datasets; sellers who also
+    connect **Seller Central** get seller analytics (sales, traffic, economics, inventory, listings, brand
+    analytics). Seller Central works on its own too. KDP authors have advertising datasets only.
+  - **Amazon Vendor** (1P): vendors have no Seller Central account, so seller analytics (sales, traffic,
+    economics, listings, A+ content) do not apply; the advertising datasets do.
   - **Agency**: advertising datasets for the managed profiles; seller analytics only where Seller Central
     is connected.
+  - **eBay seller**: eBay datasets (Promoted Listings, listings, traffic, orders, finances, messages) for the
+    connected eBay account.
 - Claude Code with plugin support. The plugin was validated with Claude Code 2.1.293. Node.js is not
   needed to use it; it is only needed to build from source (Node 22 or later).
 
@@ -79,14 +86,15 @@ short-lived REST API token for your connection, with the same permissions. WiseP
 ## What it does
 
 - **MCP tools** to list your accounts and profiles, discover datasets, run structured analytics queries
-  (and raw SQL reads), read your account's preferences and runbooks, and review your queued changes.
+  (and raw SQL reads), read your account's preferences and runbooks, and submit and review changes.
 - **Skills**
-  - `/wiseppc:connect`: check the connection, its permissions and Amazon setup, and tell Seller, Vendor,
-    Agency and KDP accounts apart.
+  - `/wiseppc:connect`: check the connection, its permissions and Amazon or eBay setup, and tell Seller,
+    Vendor, Agency and KDP accounts apart.
   - `/wiseppc:analytics`: discover datasets and answer performance questions from live data, with the
     date range, marketplace, grain and data freshness stated.
-  - `/wiseppc:mutations`: queue requested changes (bids, budgets, states, negatives, rules, Brand Store
-    page ASINs, creative assets and more), track their status, and fix and revise a change that failed.
+  - `/wiseppc:mutations`: queue requested changes (bids, budgets, states, negatives, rules, listings, A+
+    content, Brand Store pages, creative assets, eBay Promoted Listings, listings and message replies, and
+    more), track their status, and fix and revise a change that failed.
 
 ## Example prompts
 
@@ -96,15 +104,22 @@ short-lived REST API token for your connection, with the same permissions. WiseP
 - "Lower the bid on keyword X in campaign Y to $0.80 and explain why." The change is queued; whether a
   person approves it first is decided by your connection's permissions.
 - "Which of my ASINs have ad spend but are low on stock?"
+- "Which eBay Promoted Listings campaigns spent the most last month, and how did their sales compare?"
 
 ## Changes follow your connection's permissions
 
 Each write on your connection is either **gated** (a person approves the change in WisePPC; the default) or
-**direct** (queued and sent without review). The permission decides, not the request. Archiving (deleting)
-campaigns, ad groups, ads and targets is always gated. A completed change means the change was accepted for
-sending; confirm the resulting state with a read when it matters. When a change fails, Claude reads the
-reason and can submit a corrected revision, which follows the same permission. A refusal names the missing permission; widening it is up to a business owner or admin.
-Publishing a Brand Store page is not available; only the page draft can be changed.
+**direct** (queued and sent without review). The permission decides, not the request. Some changes are always
+gated: archiving (deleting) Amazon Ads campaigns, ad groups, ads and targets, deleting a seller listing, and
+publishing a Brand Store page, which sends the store's whole draft to Amazon's review and cannot be withdrawn.
+Many operations also take a dry run (`request.preview: true`): WisePPC checks the permission and the request
+and queues nothing. A completed change means the change was accepted for sending; confirm the resulting state
+with a read when it matters. When a change fails, Claude reads the reason and can submit a corrected revision,
+which follows the same permission. A refusal names the missing permission; widening it is up to a business
+owner or admin.
+
+The full list of changes, with which ones can be direct and which take a dry run, is at
+[wiseppc.com/docs/mcp](https://wiseppc.com/docs/mcp/#changes-an-ai-agent-can-make).
 
 ## Update and uninstall
 
