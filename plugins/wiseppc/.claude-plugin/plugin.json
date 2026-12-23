@@ -1,8 +1,8 @@
 {
   "name": "wiseppc",
   "displayName": "WisePPC",
-  "version": "0.3.3",
-  "description": "Amazon Ads, Amazon Seller Central and eBay in Claude Code. Analyze campaigns, search terms, ASINs, listings, A+ content, Brand Store, Attribution and eBay Promoted Listings, then submit bid, budget, keyword, campaign, listing, A+ content, Brand Store, creative asset and eBay changes through WisePPC, approved by a person or sent directly as your connection's permissions decide.",
+  "version": "0.3.4",
+  "description": "Amazon Ads, Amazon Seller Central, eBay and Walmart (US) in Claude Code. Analyze campaigns, search terms, ASINs, listings, A+ content, Brand Store, Attribution, eBay Promoted Listings and Walmart items and orders, then submit bid, budget, campaign, listing and other changes through WisePPC, approved by a person or sent directly as your connection's permissions decide.",
   "author": {
     "name": "Crystal Logistics Corp / WisePPC",
     "url": "https://wiseppc.com"
@@ -25,7 +25,8 @@
     "assets",
     "a+ content",
     "ebay",
-    "promoted listings"
+    "promoted listings",
+    "walmart"
   ],
   "icon": "./assets/icon.png",
   "documentationUrl": "https://wiseppc.com/docs/mcp/",

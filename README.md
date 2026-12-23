@@ -1,12 +1,14 @@
 # WisePPC for Claude Code
 
-Amazon Ads, Amazon Seller Central and eBay in Claude Code. Connect Claude Code to **WisePPC**
+Amazon Ads, Amazon Seller Central, eBay and Walmart (US) in Claude Code. Connect Claude Code to **WisePPC**
 (`https://mcp.wiseppc.com/mcp`) to analyze campaigns, search terms, ASINs, listings, A+ content, Brand Store,
-Attribution, profit and inventory, and eBay Promoted Listings, listings, orders and buyer messages. Then submit
-changes through WisePPC: bids, budgets, keywords, campaigns, listings, A+ content, Brand Store pages and creative
-assets on Amazon, and Promoted Listings, listings and buyer message replies on eBay. A person approves each change
-or it is sent directly, as your connection's permissions decide. The plugin provides the WisePPC MCP
-tools and three skills. The standard `wiseppc` plugin does not install or run any local code; the opt-in
+Attribution, profit and inventory, eBay Promoted Listings, listings, orders and buyer messages, and Walmart items,
+listing quality, inventory, orders and seller performance. Then submit changes through WisePPC: bids, budgets,
+keywords, campaigns, listings, A+ content, Brand Store pages and creative assets on Amazon, and Promoted Listings,
+listings and buyer message replies on eBay.
+You can also change Walmart items, prices, inventory, lag times, orders and returns.
+A person approves each change or it is sent directly, as your connection's permissions decide. The plugin provides
+the WisePPC MCP tools and three skills. The standard `wiseppc` plugin does not install or run any local code; the opt-in
 `wiseppc-live` plugin runs a small local server (see "Install").
 
 ## Requirements
@@ -14,7 +16,7 @@ tools and three skills. The standard `wiseppc` plugin does not install or run an
 - A **WisePPC account**. Start with the free 30-day trial at [wiseppc.com](https://wiseppc.com) (no credit
   card; MCP included). See [wiseppc.com/mcp](https://wiseppc.com/mcp/) for the WisePPC MCP server.
 - At least one account connected in the [WisePPC web app](https://app.wiseppc.com): **Amazon Ads**,
-  **Amazon Seller Central** or **eBay**. Claude reads and changes only what is connected and what your
+  **Amazon Seller Central**, **eBay** or **Walmart** (US). Claude reads and changes only what is connected and what your
   connection is granted.
 - Account types:
   - **Amazon Seller** (and **KDP** authors): Amazon Ads gives the advertising datasets; sellers who also
@@ -26,6 +28,9 @@ tools and three skills. The standard `wiseppc` plugin does not install or run an
     is connected.
   - **eBay seller**: eBay datasets (Promoted Listings, listings, traffic, orders, finances, messages) for the
     connected eBay account.
+  - **Walmart seller (US)**: Walmart datasets (items and listing quality, item performance, inventory, orders, returns,
+    cancellations, seller performance, search insights, pricing incentives) for the connected Walmart account.
+    Walmart advertising, WFS inbound shipments and shipping labels are not included.
 - Claude Code with plugin support. The plugin was validated with Claude Code 2.1.293. Node.js is not
   needed to use it; it is only needed to build from source (Node 22 or later).
 
@@ -69,11 +74,10 @@ Two plugins are available in the same marketplace. **Choose one; never install b
 3. Back in Claude Code, run `/wiseppc:connect` to check the connection.
 
 - **One connection is bound to one business.** To use another business, authorize again for it.
-- **Changes are gated by default:** Claude never changes your Amazon account by itself. On what the connection
-  can read, it can queue a change, and a person approves it in WisePPC before anything reaches Amazon. Owners
-  and admins can set an operation to direct (sent without review) or off, per account, in WisePPC (**AI
-  Integration → Connections & Permissions**). Permission changes apply on the next call; you do not need to
-  reconnect or start a new conversation.
+- **Changes are gated by default:** By default, on what the connection can read, Claude can only queue a change, and a
+  person approves it in WisePPC before anything reaches the marketplace. Owners and admins can set an operation to
+  direct (sent without review) or off, per account, in WisePPC (**AI Integration → Connections & Permissions**).
+  Permission changes apply on the next call; you do not need to reconnect or start a new conversation.
 - Only a signed-in person can approve a connection, and Claude never sees your password.
 - If the WisePPC MCP server is already configured in Claude Code (check `/mcp`), keep only one active
   connection: disable the other with Claude's MCP controls. The plugin never edits your existing Claude
@@ -88,13 +92,14 @@ short-lived REST API token for your connection, with the same permissions. WiseP
 - **MCP tools** to list your accounts and profiles, discover datasets, run structured analytics queries
   (and raw SQL reads), read your account's preferences and runbooks, and submit and review changes.
 - **Skills**
-  - `/wiseppc:connect`: check the connection, its permissions and Amazon or eBay setup, and tell Seller,
+  - `/wiseppc:connect`: check the connection, its permissions and Amazon, eBay or Walmart setup, and tell Seller,
     Vendor, Agency and KDP accounts apart.
   - `/wiseppc:analytics`: discover datasets and answer performance questions from live data, with the
     date range, marketplace, grain and data freshness stated.
   - `/wiseppc:mutations`: queue requested changes (bids, budgets, states, negatives, rules, listings, A+
-    content, Brand Store pages, creative assets, eBay Promoted Listings, listings and message replies, and
-    more), track their status, and fix and revise a change that failed.
+    content, Brand Store pages, creative assets, eBay Promoted Listings, listings and message replies,
+    Walmart items, prices, inventory, lag times, orders and returns, and more), track their
+    status, and fix and revise a change that failed.
 
 ## Example prompts
 
@@ -105,13 +110,15 @@ short-lived REST API token for your connection, with the same permissions. WiseP
   person approves it first is decided by your connection's permissions.
 - "Which of my ASINs have ad spend but are low on stock?"
 - "Which eBay Promoted Listings campaigns spent the most last month, and how did their sales compare?"
+- "Which of my Walmart items have the lowest listing quality scores, and what should I fix first?"
 
 ## Changes follow your connection's permissions
 
 Each write on your connection is either **gated** (a person approves the change in WisePPC; the default) or
-**direct** (queued and sent without review). The permission decides, not the request. Some changes are always
-gated: archiving (deleting) Amazon Ads campaigns, ad groups, ads and targets, deleting a seller listing, and
-publishing a Brand Store page, which sends the store's whole draft to Amazon's review and cannot be withdrawn.
+**direct** (queued and sent without review). The permission decides, not the request. Archiving
+(deleting) Amazon Ads campaigns, ad groups, ads and targets is always gated. Two other changes that cannot be taken
+back are gated by default: deleting a seller listing, and publishing a Brand Store page, which sends the store's
+whole draft to Amazon's review and cannot be withdrawn.
 Many operations also take a dry run (`request.preview: true`): WisePPC checks the permission and the request
 and queues nothing. A completed change means the change was accepted for sending; confirm the resulting state
 with a read when it matters. When a change fails, Claude reads the reason and can submit a corrected revision,

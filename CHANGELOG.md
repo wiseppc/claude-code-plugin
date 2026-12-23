@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4 - 2026-12-22
+
+- Walmart (US): the README, plugin descriptions and skills now cover Walmart alongside Amazon Ads, Seller Central and eBay. Claude can analyze Walmart items and listing quality, item performance, inventory, orders, returns, cancellations, seller performance, search insights and pricing incentives. Walmart advertising, WFS inbound shipments and shipping labels are not included.
+- Walmart changes: Claude can submit changes to Walmart items, prices, inventory, lag times, orders and returns through WisePPC, gated by default like every other change.
+- Getting started: a connected Walmart account is enough on its own, like Amazon Ads, Seller Central or eBay.
+- Corrections: deleting a seller listing and publishing a Brand Store page are gated by default, and an owner or admin can set them to direct or off (0.3.3 said always gated). Amazon Top Search Terms can be read before any account is connected. The analytics skill now says when customers' personal data starts on: when a business owner or admin signs in. An owner or admin can change it in WisePPC.
+
 ## 0.3.3 - 2026-12-17
 
 - eBay: the README, plugin descriptions and skills now cover eBay alongside Amazon Ads and Seller Central. Claude can analyze eBay Promoted Listings, listings, traffic, orders, finances and buyer messages, and submit Promoted Listings, listing and buyer message reply changes through WisePPC.
