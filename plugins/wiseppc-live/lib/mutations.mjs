@@ -2,11 +2,13 @@
 // (lib/events.mjs) follows only the changes this session made.
 //
 //   extractMutationIds(result)      the ids in a successful submit_mutation result
-//   createMutationStore(options)    { sessionId, record(ids, loginGeneration), list(), entries(), forget(ids) }
+//   createMutationStore(options)    { sessionId, record(ids, loginGeneration, result), list(), entries(), forget(ids) }
 //
 // File: <profile>/sessions/<session id>/mutations.json (directory 0700, file 0600, replaced
-// atomically). It holds ids, the time each was recorded and the login generation it was submitted
-// under, nothing else: at most 20 of them, each kept for 24 h. The session id is CLAUDE_CODE_SESSION_ID, or a random id when that is not set.
+// atomically). It holds ids, the time each was recorded, the login generation it was submitted under
+// and the status and phase submit_mutation answered with (left out when the result named none),
+// nothing else: at most 20 of them, each kept for 24 h. The session id is CLAUDE_CODE_SESSION_ID, or a
+// random id when that is not set.
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -18,6 +20,7 @@ export const MUTATION_TTL_MS = 24 * 60 * 60 * 1000;
 const FILE = 'mutations.json';
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MUTATION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const STATE_WORD = /^[a-z][a-z_]{0,39}$/; // a status or phase, e.g. pending / awaiting_approval
 const IS_WINDOWS = process.platform === 'win32';
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -59,6 +62,24 @@ export function extractMutationIds(result) {
   const fromStructured = idsInPayload(result.structuredContent);
   const ids = fromStructured.length > 0 ? fromStructured : jsonTextBlocks(result).flatMap(idsInPayload);
   return [...new Set(ids)];
+}
+
+/** The readable status and phase of one row, as { status, phase? }; {} without a status. */
+function submittedState(row) {
+  const word = value => (typeof value === 'string' && STATE_WORD.test(value) ? value : undefined);
+  const status = word(row.status);
+  const phase = word(row.phase);
+  return status === undefined ? {} : { status, ...(phase === undefined ? {} : { phase }) };
+}
+
+/** What a submit_mutation result says about the row `id` itself (top level or items[]); {} when it does not say. */
+function stateInResult(result, id) {
+  for (const payload of [result?.structuredContent, ...jsonTextBlocks(result)].filter(isObject)) {
+    const rows = [payload, ...(Array.isArray(payload.items) ? payload.items.filter(isObject) : [])];
+    const state = rows.filter(row => (asId(row.id) ?? asId(row.mutation_id)) === id).map(submittedState).find(found => found.status);
+    if (state) return state;
+  }
+  return {};
 }
 
 // --- the per-session file ----------------------------------------------------------------------
@@ -127,20 +148,22 @@ export function createMutationStore({ env = process.env, sessionId = sessionIdFr
     /**
      * Remember ids (newest last). Keeps at most `max`, dropping the oldest. Resolves the ids now held.
      * `loginGeneration` is the sign-in the ids were submitted under; the event poller ignores ids from another one.
+     * `result` is the submit_mutation result that named them: the status Claude already read there is kept, so the
+     * poller can drop the event that only repeats it.
      */
-    record: (ids, loginGeneration) => serialized(async () => {
+    record: (ids, loginGeneration, result) => serialized(async () => {
       const wanted = [...new Set(ids)].filter(asId);
       if (wanted.length === 0) return [];
       const next = await change(entries => [
         ...entries.filter(entry => !wanted.includes(entry.id)),
-        ...wanted.map(id => ({ id, added_at: now(), ...(Number.isSafeInteger(loginGeneration) ? { login_generation: loginGeneration } : {}) })),
+        ...wanted.map(id => ({ id, added_at: now(), ...(Number.isSafeInteger(loginGeneration) ? { login_generation: loginGeneration } : {}), ...stateInResult(result, id) })),
       ].slice(-max));
       return next.map(entry => entry.id);
     }),
-    /** { id, added_at, login_generation } for every id still within its 24 h (login_generation is absent on old files). */
+    /** { id, added_at, login_generation, status?, phase? } for every id still within its 24 h (login_generation is absent on old files). */
     entries: () => serialized(async () => {
       const path = join(await ensureProfileDir(env), 'sessions', sessionId, FILE);
-      return (await readEntries(path, now, ttlMs)).map(({ id, added_at, login_generation }) => ({ id, added_at, login_generation }));
+      return (await readEntries(path, now, ttlMs)).map(entry => ({ id: entry.id, added_at: entry.added_at, login_generation: entry.login_generation, ...submittedState(entry) }));
     }),
     /** Ids still within their 24 h, oldest first. */
     list: () => serialized(async () => {

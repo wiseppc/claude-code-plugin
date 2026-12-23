@@ -13,14 +13,18 @@
 // - Mutation feedback: this session's mutation ids (lib/mutations.mjs, only those submitted under the
 //   current login) are polled with one multi-type request per mutation: every 20 s for 10 min after
 //   the submit, then every 60 s, until a completed / failed / rejected event or 24 h. Other sessions
-//   never poll them, so only the submitting session is told.
+//   never poll them, so only the submitting session is told. The first mutation.status_changed is dropped when it
+//   only repeats what the submit_mutation result said (same status, and same phase where both name one).
 // - Listing and catalog events: one multi-type request per seller marketplace pair, at most 20 pairs, every
 //   max(120 s, pairs x 10 s) x multiplier (+-20%). The server's events budget (720 requests/h) is shared by
 //   every session on one connection, so a 429 doubles the multiplier (cap 4x; it halves again after each
 //   30 min without a 429). Mutation polling is not slowed down. Every session polls the pairs itself, so
-//   every session is told.
+//   every session is told. New pairs (startup, a new sign-in) are not all due at once: the first few are read
+//   right away, the rest one per 10 s with jitter. A pair's starting point is fixed when it is first listed,
+//   so a later first read still covers everything since then.
 // - Every request goes through one queue (>= 1 s apart); a 429/503 pauses all requests for at least its
-//   Retry-After, with exponential backoff on repeated failures.
+//   Retry-After, with exponential backoff on repeated failures. Pairs that fall due during a pause are spread
+//   after it like new ones, what failed last, and so are the pairs a 403 set aside when a catalog refresh brings them back.
 // - Recovery (ported from the pilot bridge): a cursor older than 55 min is dropped and the read resumes from
 //   `since`; each read restarts 60 s before the last window end; ids already delivered are skipped.
 // - Checkpoints (cursor, since, delivered event ids) live in <profile>/sessions/<session>/events.json under the
@@ -33,6 +37,9 @@ import { OAuthError, SignedOutError } from './oauth.mjs';
 import { isSignedIn, readState } from './store.mjs';
 
 export const MAX_PAIRS = 20;
+// New pairs read at once; the others follow one per pairPerPairMs. The events budget has a burst of 10 for the whole
+// connection: two sessions started together spend 2 x (1 catalog + 3 pairs) = 8 and leave room for mutation polls.
+export const FIRST_POLLS_AT_ONCE = 3;
 export const MAX_TYPES = 8; // the server accepts at most 8 types in one request
 export const OVERLAP_MS = 60_000;
 export const CURSOR_MAX_AGE_MS = 55 * 60_000; // server cursors are snapshots that expire after an hour
@@ -60,6 +67,7 @@ const MAX_RATE_MULTIPLIER = 4;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
 const CHECKPOINT_FILE = 'events.json';
+const STATUS_CHANGED = 'mutation.status_changed';
 const TERMINAL = new Set(['mutation.completed', 'mutation.failed', 'mutation.rejected']);
 const EVENT_ID = /^[A-Fa-f0-9-]{36}$/;
 const EVENT_NAME = /^[a-z][a-z0-9_.]{1,99}$/;
@@ -121,9 +129,20 @@ export function channelMessage(item, context = {}) {
   return { eventId: item.eventId, name: item.name, recordedMs, params: { content, meta } };
 }
 
+/**
+ * Whether a status_changed event says only what the submit_mutation result already told Claude. Both carry the
+ * queue row's own `status` and `phase`, in the same words. `pending` covers several phases (awaiting_approval, then
+ * ready once approved), so the phase must match too when both sides name one.
+ */
+function repeatsSubmit(item, submitted) {
+  if (!submitted?.status || !isObject(item.data) || item.data.status !== submitted.status) return false;
+  return !submitted.phase || typeof item.data.phase !== 'string' || item.data.phase === submitted.phase;
+}
+
 // --- checkpoints -------------------------------------------------------------------------------
 
-const newState = (types, sinceMs) => ({ types, since: new Date(sinceMs).toISOString(), cursor: null, cursorAt: 0, seen: new Map() });
+// `statusSeen` (mutations only): the first status_changed was handled, so no later one can be a repeat of the submit.
+const newState = (types, sinceMs) => ({ types, since: new Date(sinceMs).toISOString(), cursor: null, cursorAt: 0, seen: new Map(), statusSeen: false });
 
 function parseState(value) {
   if (!isObject(value) || !Array.isArray(value.types) || !value.types.every(type => typeof type === 'string')) return null;
@@ -131,10 +150,10 @@ function parseState(value) {
   if (!(value.cursor === null || (typeof value.cursor === 'string' && value.cursor.length <= 4096)) || !Number.isFinite(value.cursorAt)) return null;
   if (!Array.isArray(value.seen) || value.seen.length > MAX_SEEN) return null;
   if (!value.seen.every(pair => Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && EVENT_ID.test(pair[0]) && Number.isFinite(pair[1]))) return null;
-  return { types: value.types, since: value.since, cursor: value.cursor, cursorAt: value.cursorAt, seen: new Map(value.seen) };
+  return { types: value.types, since: value.since, cursor: value.cursor, cursorAt: value.cursorAt, seen: new Map(value.seen), statusSeen: value.statusSeen === true };
 }
 
-const serializeState = state => ({ types: state.types, since: state.since, cursor: state.cursor, cursorAt: state.cursorAt, seen: [...state.seen] });
+const serializeState = state => ({ types: state.types, since: state.since, cursor: state.cursor, cursorAt: state.cursorAt, seen: [...state.seen], ...(state.statusSeen ? { statusSeen: true } : {}) });
 
 /**
  * @param {object} options
@@ -179,7 +198,7 @@ export function createEvents(options) {
   let nextRequestAt = 0;
   let blockedUntil = 0;
   let failures = 0; // consecutive pausing failures (429, 5xx, network)
-  let catalogFailures = 0; // consecutive transient catalog 503s (separate: any successful poll resets `failures`)
+  let catalogFailures = 0; // consecutive failed catalog reads (separate: any successful poll resets `failures`)
   let rateMultiplier = 1; // session-local: pair intervals are stretched by this after a 429
   let lastRateLimitAt = 0;
   let lastPollAt = null;
@@ -306,7 +325,7 @@ export function createEvents(options) {
     let generation = 0;
     try {
       const state = await readState(env);
-      signedIn = isSignedIn(state);
+      signedIn = isSignedIn(state, env);
       generation = state.login_generation ?? 0;
     } catch (error) {
       log(`could not read the sign-in state: ${error.message}`);
@@ -356,14 +375,24 @@ export function createEvents(options) {
     if (granted.listing.length > 0) {
       for (const pair of pairs.slice(0, MAX_PAIRS)) wanted.set(`p:${pair.sellerId}:${pair.marketplaceId}`, pair);
     }
+    let slot = 0;
     for (const [key, task] of tasks) {
       if (task.kind === 'pair' && !wanted.has(key)) {
         tasks.delete(key);
         checkpoints.delete(key);
-      } else task.denied = false; // a fresh catalog is the "re-check later" for a 403
+        continue;
+      }
+      // A fresh catalog is the "re-check later" for a 403. Refused pairs are all overdue by now: spread them.
+      if (task.denied && task.kind === 'pair') task.due = now() + firstPollDelayMs(slot++);
+      task.denied = false;
     }
+    let added = false;
     for (const [key, pair] of wanted) {
-      if (!tasks.has(key)) tasks.set(key, { key, kind: 'pair', ...pair, due: now(), denied: false, failures: 0 });
+      if (tasks.has(key)) continue;
+      const task = { key, kind: 'pair', ...pair, due: now() + firstPollDelayMs(slot++), denied: false, failures: 0 };
+      added = true;
+      tasks.set(key, task);
+      stateFor(task); // fixes the starting point now, not at the first poll
     }
     for (const [key, task] of tasks) {
       if (task.kind === 'mutation' && granted.mutation.length === 0) tasks.delete(key);
@@ -372,11 +401,12 @@ export function createEvents(options) {
     view.state = 'active';
     view.idleReason = undefined;
     catalogDue = now() + intervals.catalogMs;
+    return added ? save() : undefined; // a session resumed before a pair's first poll keeps its starting point
   }
 
   async function refreshCatalog() {
     try {
-      applyCatalog(await getJson(new URL('catalog', `${eventsBase(origin).href}/`)));
+      await applyCatalog(await getJson(new URL('catalog', `${eventsBase(origin).href}/`)));
       failures = 0;
       catalogFailures = 0;
       lastPollAt = now();
@@ -403,7 +433,7 @@ export function createEvents(options) {
     }
     if (error instanceof OAuthError) {
       noteError(`oauth_${error.kind ?? 'error'}`);
-      pause(error.retryAfter ? retryAfterMs(String(error.retryAfter), now()) : 0);
+      pause(error.retryAfter ? retryAfterMs(String(error.retryAfter), now()) : 0, task);
       return;
     }
     if (!(error instanceof EventsError)) {
@@ -425,8 +455,7 @@ export function createEvents(options) {
     }
     if (status === 503 && error.reason === 'events_not_enabled') {
       catalogDue = now(); // switched off meanwhile: the catalog says so
-      pause(0); // and if it still says enabled (another pod), do not loop on this target
-      task.due = Math.max(task.due, blockedUntil);
+      pause(0, task); // and if it still says enabled (another pod), do not loop on this target
       return;
     }
     if (status === 403) {
@@ -436,9 +465,7 @@ export function createEvents(options) {
     }
     if (status === 429) noteRateLimited();
     if (status === 429 || status === 401 || status >= 500 || error.code === 'network_error' || error.code === 'timeout') {
-      pause(error.retryAfterMs);
-      if (task) task.due = Math.max(task.due, blockedUntil);
-      else catalogDue = blockedUntil;
+      pause(error.retryAfterMs, task);
       return;
     }
     if (status >= 400) {
@@ -450,10 +477,27 @@ export function createEvents(options) {
     retryLater(); // invalid_response, response_too_large, emit_failed, ...
   }
 
-  /** Stop every request for at least the server's Retry-After, longer on repeated failures. */
-  function pause(retryMs) {
+  /**
+   * Stop every request for at least the server's Retry-After, longer on repeated failures. `failed` is the task whose
+   * request failed, null for the catalog. Pairs that are due by the end of the pause are spread from there, the
+   * longest overdue first; a mutation that is due by then keeps its time and goes before them.
+   * What failed goes behind the others that wait: tried first again, a target that always fails would pause
+   * everything again each time, and the healthy pairs would never be read. For the same reason it also backs off by
+   * its own count of failures in a row, which the successes of others do not reset.
+   */
+  function pause(retryMs, failed) {
     failures += 1;
     blockedUntil = now() + backoffMs(failures, retryMs);
+    const waiting = [...tasks.values()].filter(task => task !== failed && !task.denied && task.due <= blockedUntil);
+    const pairs = waiting.filter(task => task.kind === 'pair').sort((a, b) => a.due - b.due);
+    const atOnce = Math.min(pairs.length, FIRST_POLLS_AT_ONCE);
+    if (failed?.kind === 'pair') pairs.push(failed);
+    for (const [n, task] of pairs.entries()) task.due = blockedUntil + 1 + n + firstPollDelayMs(n); // strictly increasing
+    // A failed mutation or catalog waits only for the pairs that are read at once (the catalog is picked by time, not by order).
+    if (failed?.kind === 'mutation') failed.due = blockedUntil + 1 + atOnce;
+    const ownRetryAt = now() + backoffMs(failed ? ++failed.failures : ++catalogFailures, retryMs);
+    if (failed) failed.due = Math.max(failed.due, ownRetryAt);
+    else catalogDue = Math.max(blockedUntil + (waiting.length - pairs.length + atOnce) * intervals.spacingMs, ownRetryAt);
   }
 
   /** A 429 from any request: stretch the pair interval (the events budget is shared by every session). */
@@ -477,6 +521,10 @@ export function createEvents(options) {
   /** Between two polls of one pair, before jitter: max(120 s, pairs x 10 s) x the 429 multiplier. */
   const pairIntervalMs = () => Math.max(intervals.pairMs, polledPairs() * intervals.pairPerPairMs) * currentMultiplier();
 
+  /** How long the nth new (or overdue) pair, from 0, waits for its poll: none for the first few, then one per slot. */
+  const firstPollDelayMs = n => (n < FIRST_POLLS_AT_ONCE ? 0
+    : Math.round((n - FIRST_POLLS_AT_ONCE + 0.5 + random()) * intervals.pairPerPairMs * currentMultiplier()));
+
   // --- polling one target -------------------------------------------------------------------------
 
   function typesFor(task) {
@@ -487,7 +535,7 @@ export function createEvents(options) {
     const types = typesFor(task);
     let state = checkpoints.get(task.key);
     if (!state) {
-      // A mutation reads from just before it was submitted; a seller pair never replays: it starts 60 s ago.
+      // A mutation reads from just before it was submitted; a seller pair never replays: it starts 60 s before it was first listed.
       const sinceMs = task.kind === 'mutation' ? Math.min(task.addedAt, now()) - OVERLAP_MS : now() - OVERLAP_MS;
       state = newState(types, sinceMs);
       checkpoints.set(task.key, state);
@@ -549,12 +597,16 @@ export function createEvents(options) {
           continue;
         }
         if (!allowed.has(message.name) || state.seen.has(message.eventId)) continue;
-        try {
-          await emit(message.params);
-        } catch {
-          throw new EventsError('emit_failed'); // not marked as seen: the next poll delivers it again
+        const statusChanged = task.kind === 'mutation' && message.name === STATUS_CHANGED;
+        if (!(statusChanged && !state.statusSeen && repeatsSubmit(item, task.submitted))) {
+          try {
+            await emit(message.params);
+          } catch {
+            throw new EventsError('emit_failed'); // not marked as seen: the next poll delivers it again
+          }
+          delivered += 1;
         }
-        delivered += 1;
+        if (statusChanged) state.statusSeen = true;
         state.seen.set(message.eventId, message.recordedMs);
         if (state.seen.size > MAX_SEEN) state.seen.delete(state.seen.keys().next().value);
         if (task.kind === 'mutation' && TERMINAL.has(message.name)) task.done = true;
@@ -615,7 +667,7 @@ export function createEvents(options) {
     for (const entry of entries) {
       const key = `m:${entry.id}`;
       current.add(key);
-      if (!tasks.has(key)) tasks.set(key, { key, kind: 'mutation', mutationId: entry.id, addedAt: entry.added_at, due: t, denied: false, failures: 0 });
+      if (!tasks.has(key)) tasks.set(key, { key, kind: 'mutation', mutationId: entry.id, addedAt: entry.added_at, submitted: { status: entry.status, phase: entry.phase }, due: t, denied: false, failures: 0 });
     }
     for (const [key, task] of tasks) {
       if (task.kind === 'mutation' && !current.has(key)) {

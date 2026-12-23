@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.5 - 2026-12-23
+
+- Fixed: `wiseppc-live` could not sign in, or stay signed in, after a change on the WisePPC server; it failed with "The protected resource in WisePPC metadata does not match the server". The standard `wiseppc` plugin was not affected.
+- Analytics skill: `query` takes no required date range (the last 30 days by default), offers hourly data where a dataset has it, and returns at most 190 days of daily data per request. The skill now also shows how to sort.
+- `wiseppc-live` sign-in: signing in recovers by itself when WisePPC no longer knows the plugin's registration, signing out says so when it fails and also works when the stored sign-in is damaged, and a sign-in is only ever used with the server that issued it.
+- `wiseppc-live` tools: several requests on an expired session recover together, the full tool list is read when it comes in pages, and offline the saved list appears after about 3 seconds. A new profile gets WisePPC's instructions in its first session.
+- `wiseppc-live` events: the first checks are spread out so that a start does not hit the rate limit, an account that keeps failing no longer slows down the others, and the first notice about a change is left out when it only repeats what `submit_mutation` answered.
+- `wiseppc-live` shutdown: a running token refresh and the saved lists are finished before the server stops.
+
 ## 0.3.4 - 2026-12-22
 
 - Walmart (US): the README, plugin descriptions and skills now cover Walmart alongside Amazon Ads, Seller Central and eBay. Claude can analyze Walmart items and listing quality, item performance, inventory, orders, returns, cancellations, seller performance, search insights and pricing incentives. Walmart advertising, WFS inbound shipments and shipping labels are not included.

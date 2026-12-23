@@ -10,11 +10,15 @@
 //   the new one, never a partial write.
 // - The lock is a file created with O_EXCL. A lock is stale after 60 s, or when its owner is a dead
 //   process on this host. Stale locks are stolen by renaming them away.
+// - Tokens belong to the server that issued them (`issuer`). A profile whose tokens are from another
+//   server than the configured one is not signed in (isSignedIn), and those tokens are left alone.
+// - On Windows a lock file that is being deleted, or that another handle has open, answers EPERM,
+//   EACCES or EBUSY for a moment, so every lock operation retries those (retryBusy).
 // This is unsafe on NFS home directories (O_EXCL is not reliable there); the plan accepts that.
 
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
-import { renameWithRetry, retryBusy } from './files.mjs';
+import { chmod, lstat, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { isBusyError, renameWithRetry, retryBusy } from './files.mjs';
 import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -25,10 +29,9 @@ export const LOCK_FILE = 'oauth.lock';
 const IS_WINDOWS = process.platform === 'win32';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
-/** Test seam: replaces the rename (and its backoff wait) used by writeState when a caller passes none. */
-export const testHooks = { rename: undefined, wait: undefined };
-
 export class StoreError extends Error {}
+/** oauth.json is a regular file, but not a usable one. */
+export class DamagedStateError extends StoreError {}
 export class LockTimeoutError extends Error {}
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -80,7 +83,20 @@ export async function ensureProfileDir(env = process.env) {
 }
 
 export const emptyState = () => ({ version: 1, generation: 0, login_generation: 0 });
-export const isSignedIn = state => typeof state.access_token === 'string' && typeof state.refresh_token === 'string';
+
+/**
+ * The origin of the server the stored tokens belong to when that is not the configured one, else null.
+ * Every version has stored `issuer` with the tokens; a file without it is taken to be production's.
+ */
+export function otherServer(state, env = process.env) {
+  if (!state.access_token && !state.refresh_token) return null;
+  const issuer = state.issuer ?? new URL(DEFAULT_MCP_URL).origin;
+  return issuer === mcpUrl(env).origin ? null : issuer;
+}
+
+/** Whether the state holds a sign-in to the configured server. */
+export const isSignedIn = (state, env = process.env) =>
+  typeof state.access_token === 'string' && typeof state.refresh_token === 'string' && otherServer(state, env) === null;
 
 /** Read oauth.json. A missing file is an empty state; a symlink or non-file is an error. */
 export async function readState(env = process.env) {
@@ -107,7 +123,7 @@ export async function readState(env = process.env) {
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
     return { ...emptyState(), ...parsed };
   } catch {
-    throw new StoreError(`${STATE_FILE} is unreadable. Run wiseppc_live_logout, then sign in again.`);
+    throw new DamagedStateError(`${STATE_FILE} is unreadable. Run wiseppc_live_logout, then sign in again.`);
   }
 }
 
@@ -137,7 +153,7 @@ export async function writeState(state, env = process.env, options = {}) {
   }
   await handle.close();
   try {
-    await renameWithRetry(temp, path, { ...options, rename: options.rename ?? testHooks.rename, wait: options.wait ?? testHooks.wait });
+    await renameWithRetry(temp, path, options);
   } catch (error) {
     await unlink(temp).catch(() => {});
     throw error;
@@ -166,7 +182,7 @@ async function readLock(path) {
   let text;
   let mtimeMs;
   try {
-    [text, mtimeMs] = [await readFile(path, 'utf8'), (await lstat(path)).mtimeMs];
+    [text, mtimeMs] = await retryBusy(async () => [await readFile(path, 'utf8'), (await lstat(path)).mtimeMs]);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -189,45 +205,50 @@ function isStale(lock, staleMs) {
 async function stealLock(path, seen) {
   const aside = `${path}.stale.${randomBytes(6).toString('hex')}`;
   try {
-    await rename(path, aside);
+    const moved = await retryBusy(async () => {
+      // Checked on every try: while we waited, the stale lock may have become someone's fresh one.
+      const now = await readLock(path);
+      if (now?.nonce !== seen.nonce || now?.ts !== seen.ts) return false;
+      await rename(path, aside);
+      return true;
+    });
+    if (!moved) return;
   } catch (error) {
     if (error.code === 'ENOENT') return; // someone else already removed it
     throw error;
   }
   const taken = await readLock(aside);
-  if (taken && taken.nonce !== seen.nonce) {
-    // We moved a lock that is not the stale one. Restore it unless a new lock already exists.
-    await open(path, 'wx', 0o600).then(async handle => {
+  if (taken?.nonce !== undefined && taken.nonce !== seen.nonce) {
+    // We moved a lock that is not the stale one. Restore it unless a new lock already exists. One without a
+    // nonce is not restored: nobody would recognise it, and its creator, who writes the nonce before it
+    // confirms the lock, cannot hold it yet. It finds the lock gone and tries again.
+    await retryBusy(() => open(path, 'wx', 0o600)).then(async handle => {
       await handle.writeFile(JSON.stringify({ pid: taken.pid, host: taken.host, nonce: taken.nonce, ts: taken.ts }));
       await handle.close();
     }).catch(() => {});
   }
-  await unlink(aside).catch(() => {});
+  await retryBusy(() => unlink(aside)).catch(() => {});
 }
 
-/**
- * Run fn while holding oauth.lock. fn receives { stillHeld } to re-check ownership before an
- * irreversible step (the lock could have been stolen if fn ran longer than staleMs).
- */
-export async function withLock(fn, { waitMs = 30_000, staleMs = 60_000, env = process.env } = {}) {
-  const dir = await ensureProfileDir(env);
-  const path = join(dir, LOCK_FILE);
-  const nonce = randomBytes(12).toString('hex');
+/** Wait for the lock and take it under `nonce`. */
+async function acquireLock(path, nonce, { waitMs, staleMs }) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
-      const handle = await open(path, 'wx', 0o600);
+      const handle = await retryBusy(() => open(path, 'wx', 0o600));
       try {
         await handle.writeFile(JSON.stringify({ pid: process.pid, host: hostname(), nonce, ts: Date.now() }));
         await handle.sync();
       } finally {
         await handle.close();
       }
-      if ((await readLock(path))?.nonce === nonce) break; // re-read: confirm no one stole it in between
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
     }
+    // Re-read: confirm no one stole it in between. A stealer may also have moved our new lock aside
+    // and put it back, so a lock with our nonce is ours even when this round did not create it.
     const seen = await readLock(path);
+    if (seen?.nonce === nonce) return;
     if (seen && isStale(seen, staleMs)) {
       await stealLock(path, seen);
       continue;
@@ -235,10 +256,45 @@ export async function withLock(fn, { waitMs = 30_000, staleMs = 60_000, env = pr
     if (Date.now() >= deadline) throw new LockTimeoutError('Timed out waiting for another WisePPC Live process to finish refreshing the sign-in.');
     await sleep(100 + Math.random() * 400);
   }
+}
+
+/** Remove our lock. Never throws, and never touches a lock that belongs to someone else. */
+async function releaseLock(path, nonce) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const lock = await readLock(path).catch(() => null);
+    if (lock?.nonce === nonce) {
+      await retryBusy(() => unlink(path)).catch(async error => {
+        // It cannot be deleted: mark it stale, so others steal it instead of waiting for it to age.
+        if (error.code !== 'ENOENT') await writeFile(path, JSON.stringify({ pid: process.pid, host: hostname(), nonce, ts: 0 }));
+      }).catch(() => {});
+      return;
+    }
+    if (lock?.nonce !== undefined) return;
+    // Missing or half written: a stealer may have moved it aside and be putting it back. Look again,
+    // or the restored lock would have no owner left to remove it.
+    await sleep(25);
+  }
+}
+
+/**
+ * Run fn while holding oauth.lock. fn receives { stillHeld } to re-check ownership before an
+ * irreversible step (the lock could have been stolen if fn ran longer than staleMs).
+ * Throws LockTimeoutError when the lock cannot be had, whether it is held or its file is unusable.
+ */
+export async function withLock(fn, { waitMs = 30_000, staleMs = 60_000, env = process.env } = {}) {
+  const dir = await ensureProfileDir(env);
+  const path = join(dir, LOCK_FILE);
+  const nonce = randomBytes(12).toString('hex');
   try {
-    return await fn({ stillHeld: async () => (await readLock(path))?.nonce === nonce });
+    await acquireLock(path, nonce, { waitMs, staleMs });
+  } catch (error) {
+    if (isBusyError(error)) throw new LockTimeoutError(`The sign-in lock file ${LOCK_FILE} could not be used (${error.code}). Try again.`);
+    throw error;
+  }
+  try {
+    return await fn({ stillHeld: async () => (await readLock(path).catch(() => null))?.nonce === nonce });
   } finally {
-    if ((await readLock(path).catch(() => null))?.nonce === nonce) await unlink(path).catch(() => {});
+    await releaseLock(path, nonce);
   }
 }
 

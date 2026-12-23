@@ -31,12 +31,12 @@ Use `query` with `describe(kind="datasets")`; use `run_sql` (raw SQL) only for w
 2. **`describe(kind="datasets")` with the chosen dataset's `id`**: metrics, segments (dimensions), grain, time coverage, filter operators and gotchas. `expand` returns full entries for named fields; `detail: "full"` returns everything. Segments are breakdowns that fan rows out; attributes only label rows at the existing grain.
 3. **`query`** with:
    - `dataset`, plus the account's `target` from `get_session_context(section="accounts")`: an Ads profile's `target` for Ads datasets, a seller marketplace's (`seller_accounts[].targets`) for seller datasets, an eBay account's (`ebay_accounts`) for eBay datasets, a Walmart account's (`walmart_accounts`) for Walmart datasets
-   - `time_range`: required `{start, end}` as ISO dates, clamped to the available data
+   - `time_range`: `{start, end}` as ISO dates, clamped to the available data. Left out, it is the last 30 days; snapshot datasets take none
    - `metrics` (for example `impressions`, `clicks`, `sales`, `acos`; ratios are computed after aggregation, never average them yourself) and `dimensions` (for example `campaign_name`, `asin`)
-   - `granularity`: `total` (default), `daily`, `weekly` or `monthly`
+   - `granularity`: `total` (default), `daily` (at most 190 days at a time), `weekly` or `monthly`, and `hourly` where the dataset lists it (shorter windows; its `describe` entry gives the limits)
    - `filters` (on dimensions, before aggregation) and `having` (on metrics, after aggregation)
    - `compare: "previous_period"` adds `<metric>_prev` and `<metric>_delta` (total granularity only)
-   - `sort`, `limit` and `offset`; `format` and `round` shape the output
+   - `sort` (for example `[{"field": "cost", "dir": "desc"}]`, by a selected metric or dimension), `limit` and `offset`; `format` and `round` shape the output
 
 ### Dataset gotchas
 

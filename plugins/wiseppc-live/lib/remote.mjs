@@ -12,8 +12,10 @@
 // - The session is created lazily by the first request. Afterwards every POST carries
 //   `Mcp-Session-Id` and `MCP-Protocol-Version`.
 // - 401: the token is force-refreshed once (getAccessToken does that under the shared lock) and the
-//   request is retried once. 404 with a session: the session expired, so we initialize again and
-//   retry once. 429 becomes a RemoteError carrying Retry-After.
+//   request is retried once. 404 with a session: the session expired and the server ran nothing, so we
+//   initialize again (one initialize for all requests that hit it) and retry once. Nothing else is
+//   retried: after a dropped connection or a timeout the server may have run the call.
+//   429 becomes a RemoteError carrying Retry-After.
 // - Limits: 8 MiB per response, no redirects, a User-Agent, and a timeout on every request.
 // - Aborting the caller's signal cancels the fetch and sends notifications/cancelled upstream.
 import { SUPPORTED_PROTOCOL_VERSIONS, LATEST_PROTOCOL_VERSION } from './stdio.mjs';
@@ -112,6 +114,8 @@ export function createRemote(options) {
   let session = null; // { id, version } once initialized; id is null for a stateless server
   let starting = null; // the in-flight initialize, shared by concurrent first requests
   let nextId = 0;
+  let listEpoch = 0; // see the getter below
+  const lifetime = new AbortController(); // aborted by close()
 
   // --- one HTTP exchange -----------------------------------------------------------------------
 
@@ -189,6 +193,7 @@ export function createRemote(options) {
     for await (const message of messages) {
       if (!isObject(message)) continue;
       if (typeof message.method === 'string') {
+        if (message.method === 'notifications/tools/list_changed') listEpoch++;
         if (message.id === undefined) onNotification(message.method, message.params);
         else answerServerRequest(message, post);
         continue;
@@ -212,24 +217,24 @@ export function createRemote(options) {
 
   /**
    * Send one message with the 401 and session-expiry recovery. Resolves the result for `expectId`.
-   * `useSession` is false only for initialize.
+   * `on` pins the message to one session (null: none, for initialize) and turns the session recovery off;
+   * without it the message goes out on the current session, whichever request created it.
    */
-  async function exchange(body, { expectId, signal, timeoutMs, useSession = true, onHeaders }) {
+  async function exchange(body, { expectId, signal, timeoutMs, on, onHeaders }) {
     let refreshedToken = false;
     let reinitialized = false;
     let token = (await getAccessToken()).token;
     for (;;) {
-      const sessionState = useSession ? session : null;
+      const sessionState = on === undefined ? await ensureSession() : on;
       const { response, signal: combined, timeout } = await postOnce(body, { token, sessionState, signal, timeoutMs });
       let recovery; // set when this response is a 401 or an expired session that we can recover from
       try {
         if (response.status === 401 && !refreshedToken) recovery = 'refresh';
-        // `!starting`: a 404 while initializing is a real failure, and re-initializing would wait on itself.
-        else if (response.status === 404 && useSession && sessionState?.id && !reinitialized && !starting) recovery = 'reinitialize';
+        else if (response.status === 404 && on === undefined && sessionState.id && !reinitialized) recovery = 'reinitialize';
         else {
           if (!response.ok) throw await failureFor(response);
           onHeaders?.(response.headers);
-          return await readAnswer(response, expectId, reply => post(reply, { signal }));
+          return await readAnswer(response, expectId, reply => post(reply, { signal, on: sessionState }));
         }
       } catch (error) {
         throw transportError(error, signal, timeout);
@@ -244,23 +249,31 @@ export function createRemote(options) {
       } else {
         reinitialized = true;
         if (session === sessionState) session = null; // another request may have renewed it already
-        await ensureSession();
       }
     }
   }
 
-  /** A fire-and-forget style POST that expects no answer body (notifications and replies). */
-  function post(message, { signal, timeoutMs = SETUP_TIMEOUT_MS } = {}) {
-    return exchange(message, { expectId: undefined, signal, timeoutMs });
+  /** A fire-and-forget style POST that expects no answer body (notifications and replies), for one session only. */
+  function post(message, { signal, timeoutMs = SETUP_TIMEOUT_MS, on = session } = {}) {
+    return exchange(message, { expectId: undefined, signal, timeoutMs, on });
   }
 
   // --- the session and the public request ------------------------------------------------------
 
   function ensureSession() {
     if (session) return Promise.resolve(session);
-    starting ??= startSession().finally(() => {
-      starting = null;
-    });
+    if (!starting) {
+      const mine = startSession().then(created => {
+        if (starting === mine) { // not when resetSession() ran meanwhile
+          session = created;
+          listEpoch++;
+        }
+        return created;
+      }).finally(() => {
+        if (starting === mine) starting = null;
+      });
+      starting = mine;
+    }
     return starting;
   }
 
@@ -272,12 +285,12 @@ export function createRemote(options) {
       id,
       method: 'initialize',
       params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'wiseppc-live', version: clientVersion } },
-    }, { expectId: id, timeoutMs: SETUP_TIMEOUT_MS, useSession: false, onHeaders: received => (headers = received) });
+    }, { expectId: id, timeoutMs: SETUP_TIMEOUT_MS, signal: lifetime.signal, on: null, onHeaders: received => (headers = received) });
     const version = result?.protocolVersion;
     if (!SUPPORTED_PROTOCOL_VERSIONS.includes(version)) {
       throw new RemoteError(`The WisePPC server answered with a protocol version this plugin does not support (${version}).`, { kind: 'protocol' });
     }
-    session = { id: headers.get('mcp-session-id') || null, version }; // a stateless server sends no session id
+    const created = { id: headers.get('mcp-session-id') || null, version }; // a stateless server sends no session id
     if (typeof result?.instructions === 'string' && result.instructions) {
       try {
         onInstructions(result.instructions);
@@ -285,13 +298,8 @@ export function createRemote(options) {
         log(`could not keep the server instructions: ${error.message}`);
       }
     }
-    try {
-      await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    } catch (error) {
-      session = null;
-      throw error;
-    }
-    return session;
+    await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, { on: created });
+    return created; // only now may requests use it
   }
 
   /**
@@ -305,6 +313,7 @@ export function createRemote(options) {
     await ensureSession();
     const id = ++nextId;
     const cancelUpstream = () => {
+      if (!session) return; // expired: the server has nothing to cancel
       post({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'Cancelled by the client' } }).catch(() => {});
     };
     signal?.addEventListener('abort', cancelUpstream, { once: true });
@@ -318,9 +327,21 @@ export function createRemote(options) {
 
   return {
     request,
+    /** Start the session now instead of with the first request. */
+    connect: async () => {
+      await ensureSession();
+    },
+    /** Shutdown: give up an initialize that is still on its way, so that it cannot delay the exit. */
+    close: () => lifetime.abort(),
+    /** Changes when the server's tool list may have changed: a new session, a reset, or its list_changed. */
+    get listEpoch() {
+      return listEpoch;
+    },
     /** Forget the session (after sign-in changes); the next request initializes a new one. */
     resetSession: () => {
       session = null;
+      starting = null; // it belongs to the old sign-in
+      listEpoch++;
     },
     get hasSession() {
       return session !== null;

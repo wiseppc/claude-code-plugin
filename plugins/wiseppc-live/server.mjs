@@ -13,7 +13,7 @@
 // WISEPPC_LIVE_NO_BROWSER=1 to print the sign-in URL without opening a browser.
 import { readFileSync } from 'node:fs';
 import { createStdioServer } from './lib/stdio.mjs';
-import { getAccessToken, logout, OAuthError, serverConfig, SignedOutError, startLogin, status } from './lib/oauth.mjs';
+import { finishRefresh, getAccessToken, logout, OAuthError, serverConfig, SignedOutError, startLogin, status } from './lib/oauth.mjs';
 import { StoreError, LockTimeoutError } from './lib/store.mjs';
 import { createRemote } from './lib/remote.mjs';
 import { createProxy } from './lib/proxy.mjs';
@@ -88,6 +88,7 @@ function statusText(info, events) {
     `Server: ${info.server}`,
     info.signedIn ? `Signed in: yes (access token valid for about ${Math.round(info.accessTokenSecondsLeft / 60)} min; it refreshes automatically)` : 'Signed in: no',
   ];
+  if (info.otherServer) lines.push(`The stored sign-in belongs to another server (${info.otherServer}) and is not used here. Set WISEPPC_LIVE_MCP_URL back to use it; signing in here replaces it.`);
   if (!info.signedIn) lines.push(info.loginPending ? 'A sign-in is waiting for approval in the browser.' : 'Run wiseppc_live_login to sign in.');
   if (info.signedOutReason) lines.push(`Last sign-in ended: ${info.signedOutReason}`);
   if (info.storeWriteError) lines.push(`Warning: ${info.storeWriteError}`);
@@ -117,6 +118,8 @@ async function callLocal(name) {
     if (name === 'wiseppc_live_logout') {
       const result = await logout();
       await proxy?.checkSignIn(); // announces the changed tool list
+      if (result.otherServer) return text(`Not signed in to this server; nothing was removed. The stored sign-in belongs to ${result.otherServer}: set WISEPPC_LIVE_MCP_URL back to that server to sign out of it.`);
+      if (result.damaged && !result.revoked) return text('The stored sign-in was unreadable and has been removed from this computer. The connection could not be revoked at WisePPC; revoke it from your WisePPC settings if needed.');
       if (!result.wasSignedIn) return text('Not signed in; nothing to remove.');
       return text(result.revoked ? 'Signed out. The WisePPC connection was revoked.' : 'Signed out on this computer. WisePPC could not be reached to revoke the connection; revoke it from your WisePPC settings if needed.');
     }
@@ -139,7 +142,13 @@ async function runCli(command) {
   const out = line => process.stdout.write(`${line}\n`);
   try {
     if (command === 'status') return out(statusText(await status()));
-    if (command === 'logout') return out((await callLocal('wiseppc_live_logout')).content[0].text);
+    if (command === 'logout') {
+      const result = await callLocal('wiseppc_live_logout');
+      if (!result.isError) return out(result.content[0].text);
+      process.stderr.write(`${result.content[0].text}\n`);
+      process.exitCode = 1;
+      return;
+    }
     const login = await beginLogin(undefined, { keepAlive: true });
     if (login.already) return out('Already signed in. Run `node server.mjs logout` first to sign in as someone else.');
     out(`Open this link to sign in to WisePPC:\n${login.url}\n\nWaiting for approval in the browser...`);
@@ -195,20 +204,28 @@ function startServer() {
     emit: params => stdio.notify('notifications/claude/channel', params),
     log,
   });
+  const shutdown = () => {
+    events.stop();
+    return Promise.all([proxy.close(), finishRefresh()]);
+  };
+  const cached = proxy.cachedInstructions();
   stdio = createStdioServer({
     serverInfo: { name: 'wiseppc', version: manifest.version },
-    instructions: serverInstructions(proxy.cachedInstructions()),
+    // Nothing cached (a new profile): give the remote server a moment to send them before answering.
+    instructions: cached ? serverInstructions(cached) : async () => serverInstructions(await proxy.firstInstructions()),
     listTools: proxy.listTools,
     callTool: proxy.callTool,
     onInitialized: events.start, // nothing is requested or sent before the client says it is ready
-    onClose: () => {
-      proxy.stopWatching();
-      events.stop();
-    },
+    onClose: () => void shutdown(),
   });
+  // A signal would cut a cache write or a token refresh short. Finish them (bounded), then let the signal end the process as usual.
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => void shutdown().finally(() => process.kill(process.pid, signal)));
+  }
   void pruneSessions();
   void proxy.startWatching();
-  // stdin ending stops the watcher and lets the event loop drain, so the process exits on its own.
+  // stdin ending stops the watcher and lets the event loop drain, so the process exits on its own. It is
+  // never forced: a token refresh cut off halfway would lose the rotated refresh token and the sign-in.
 }
 
 const command = process.argv[2];

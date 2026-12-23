@@ -33,7 +33,7 @@ export function negotiateVersion(requested) {
 /**
  * @param {object} options
  * @param {{name: string, version: string}} options.serverInfo
- * @param {string} [options.instructions]
+ * @param {string | (() => Promise<string>)} [options.instructions]   a function is awaited when initialize arrives; it must be quick
  * @param {(params: object) => object[] | {tools: object[], nextCursor?: string} | Promise<...>} options.listTools
  *        current tool definitions; params is the request's params (it carries the paging cursor)
  * @param {(name: string, args: object, signal: AbortSignal, params: object) => Promise<object>} options.callTool
@@ -118,18 +118,31 @@ export function createStdioServer(options) {
     }
   }
 
+  function answerInitialize(message, instructionText) {
+    const params = isObject(message.params) ? message.params : {};
+    const result = {
+      protocolVersion: negotiateVersion(params.protocolVersion),
+      capabilities: CAPABILITIES,
+      serverInfo,
+    };
+    if (instructionText) result.instructions = instructionText;
+    respond(message.id, result);
+  }
+
+  async function onInitializeWaiting(message) {
+    let instructionText;
+    try {
+      instructionText = await instructions();
+    } catch (error) {
+      log(`could not get the instructions: ${error?.message ?? error}`); // initialize never fails for this
+    }
+    answerInitialize(message, instructionText);
+  }
+
   function onRequest(message) {
     switch (message.method) {
-      case 'initialize': {
-        const params = isObject(message.params) ? message.params : {};
-        const result = {
-          protocolVersion: negotiateVersion(params.protocolVersion),
-          capabilities: CAPABILITIES,
-          serverInfo,
-        };
-        if (instructions) result.instructions = instructions;
-        return respond(message.id, result);
-      }
+      case 'initialize':
+        return typeof instructions === 'function' ? void onInitializeWaiting(message) : answerInitialize(message, instructions);
       case 'ping':
         return respond(message.id, {});
       case 'tools/list':

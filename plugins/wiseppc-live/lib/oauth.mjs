@@ -9,22 +9,31 @@
 // - Registration (JSON only): a public client, redirect http://127.0.0.1/callback. At authorize time
 //   the loopback port may differ from the registered one; host, path and query must match, and the
 //   token request must repeat the exact redirect_uri used at authorize.
+// - A client id the server no longer knows is refused only at authorize (400 invalid_client, shown in
+//   the browser), never at the token endpoint, so a login asks authorize first (see clientForgotten).
 // - The callback carries `state` and `iss` (and `error=access_denied` if the user declines).
 // - Refresh tokens are single use and rotate. Reusing one revokes the whole connection, so a refresh
 //   is only ever sent while holding oauth.lock, after re-reading the file (see refreshLocked).
 // - 400 invalid_grant is the only answer that ends the sign-in. 429, 5xx and network errors never do.
+// - Tokens are only ever sent to the server that issued them (see otherServer in store.mjs).
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { join } from 'node:path';
 import { openBrowser } from './browser.mjs';
-import { emptyState, isSignedIn, mcpUrl, profileName, readState, updateState, withLock, writeState } from './store.mjs';
+import { retryBusy } from './files.mjs';
+import {
+  DamagedStateError, emptyState, isSignedIn, LockTimeoutError, mcpUrl, otherServer, profileDir, profileName, readState, STATE_FILE, StoreError, updateState, withLock, writeState,
+} from './store.mjs';
 
 export const CLIENT_NAME = 'Claude Code (WisePPC Live)';
 const REGISTERED_REDIRECT = 'http://127.0.0.1/callback';
 const REFRESH_MARGIN_MS = 120_000; // refresh when fewer than 120 s remain
 const REFRESH_TIMEOUT_MS = 12_000; // keeps a refresh well inside the 60 s lock staleness
 const REQUEST_TIMEOUT_MS = 20_000;
+const CLIENT_CHECK_TIMEOUT_MS = 5000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 export const LOGIN_TIMEOUT_MS = 10 * 60_000; // the server keeps an authorization request for at least 5 min
 
@@ -44,6 +53,7 @@ function userAgent() {
 
 const SIGNED_OUT_MESSAGES = {
   not_signed_in: 'Not signed in to WisePPC. Run wiseppc_live_login to sign in.',
+  other_server: 'Not signed in to this WisePPC server: the stored sign-in belongs to another one. Run wiseppc_live_login to sign in here (it replaces the stored sign-in), or set WISEPPC_LIVE_MCP_URL back to use it.',
   invalid_grant: 'The WisePPC connection has ended (it expired, was revoked, or was replaced). Run wiseppc_live_login to sign in again.',
   invalid_client: 'WisePPC no longer recognizes this client registration. Run wiseppc_live_login to register and sign in again.',
   invalid_response: 'WisePPC answered the sign-in refresh unexpectedly, so the stored sign-in was discarded. Run wiseppc_live_login to sign in again.',
@@ -57,7 +67,7 @@ export class SignedOutError extends Error {
   }
 }
 
-/** kind: invalid_grant | invalid_client | rate_limited | unavailable | network | protocol */
+/** kind: invalid_grant | invalid_client | rate_limited | unavailable | network | protocol | cancelled */
 export class OAuthError extends Error {
   constructor(message, { kind, status, retryAfter } = {}) {
     super(message);
@@ -150,7 +160,7 @@ function checkEndpoint(value, origin, name) {
 
 /** Fetch and validate both metadata documents. Everything must be on the configured origin. */
 export async function discover(config = serverConfig()) {
-  const { origin } = config;
+  const { origin, url } = config;
   const cached = discoveryCache.get(origin);
   if (cached && Date.now() - cached.at < DISCOVERY_TTL_MS) return cached.meta;
 
@@ -164,7 +174,8 @@ export async function discover(config = serverConfig()) {
   const strip = value => (typeof value === 'string' ? value.replace(/\/+$/, '') : value);
 
   const resource = await fetchMetadata('/.well-known/oauth-protected-resource');
-  if (strip(resource.resource) !== origin) throw new OAuthError('The protected resource in WisePPC metadata does not match the server; refusing to sign in.', { kind: 'protocol' });
+  // The server names its MCP endpoint (RFC 9728); older versions named the origin. It accepts both in requests.
+  if (![origin, strip(url.href)].includes(strip(resource.resource))) throw new OAuthError('The protected resource in WisePPC metadata does not match the server; refusing to sign in.', { kind: 'protocol' });
   if (!Array.isArray(resource.authorization_servers) || !resource.authorization_servers.map(strip).includes(origin)) {
     throw new OAuthError('WisePPC metadata names a different authorization server; refusing to sign in.', { kind: 'protocol' });
   }
@@ -193,10 +204,26 @@ export function resetDiscoveryCache() {
 
 // --- client registration -----------------------------------------------------------------------
 
-/** Register once per profile (and again only if the server or its registration changed). */
+/**
+ * True only when the server says it does not know this client id. The server looks the client up before
+ * anything else, and the request leaves out what a real one needs, so a known client is refused too
+ * (invalid_request) and nothing is stored. Any other answer, or none, keeps the registration.
+ */
+async function clientForgotten(meta, clientId) {
+  const url = new URL(meta.authorization_endpoint);
+  url.search = new URLSearchParams({ client_id: clientId, redirect_uri: REGISTERED_REDIRECT }).toString();
+  try {
+    const result = await http(url, { timeoutMs: CLIENT_CHECK_TIMEOUT_MS });
+    return [400, 401].includes(result.status) && result.json?.error === 'invalid_client';
+  } catch {
+    return false;
+  }
+}
+
+/** Register once per profile (and again only if the server changed or forgot the registration). */
 async function ensureClient(meta) {
   const state = await readState();
-  if (state.client_id && state.issuer === meta.issuer) return state.client_id;
+  if (state.client_id && state.issuer === meta.issuer && !(await clientForgotten(meta, state.client_id))) return state.client_id;
   const result = await http(meta.registration_endpoint, {
     method: 'POST',
     json: {
@@ -212,7 +239,12 @@ async function ensureClient(meta) {
   const clientId = result.json?.client_id;
   if (typeof clientId !== 'string' || !clientId) throw new OAuthError('WisePPC did not return a client id.', { kind: 'protocol' });
   await updateState(current => {
-    // A different issuer means any stored tokens belong to another server; they cannot be used.
+    // Tokens of another server stay until this login completes and replaces them. Until then the new
+    // client id is not stored, so an abandoned login costs one more registration.
+    if (otherServer(current)) return current;
+    // A sign-in another process just stored keeps the client id its tokens were issued to; ours is
+    // stored with our own tokens when this login completes.
+    if (current.issuer === meta.issuer && current.client_id && isSignedIn(current)) return current;
     const base = current.issuer === meta.issuer ? current : { ...emptyState(), login_generation: current.login_generation, generation: current.generation };
     return { ...base, issuer: meta.issuer, client_id: clientId };
   });
@@ -229,6 +261,17 @@ function parseTokens(json, { requireRefresh }) {
     (!requireRefresh || (typeof json.refresh_token === 'string' && json.refresh_token));
   if (!ok) throw new OAuthError('WisePPC returned an unexpected token response.', { kind: 'protocol' });
   return { access_token: json.access_token, refresh_token: json.refresh_token, expires_at: Date.now() + json.expires_in * 1000 };
+}
+
+/** End the whole connection, the access token included. Best effort: false when the server did not confirm it. */
+async function revokeConnection(meta, clientId, refreshToken) {
+  if (!meta.revocation_endpoint) return false;
+  try {
+    const result = await http(meta.revocation_endpoint, { method: 'POST', form: { token: refreshToken, client_id: clientId }, timeoutMs: 10_000 });
+    return result.status === 200;
+  } catch {
+    return false;
+  }
 }
 
 async function tokenRequest(meta, form, { what, timeoutMs }) {
@@ -280,6 +323,7 @@ export async function startLogin(options = {}) {
   let finish;
   const done = new Promise(resolve => (finish = resolve));
   let settled = false;
+  let exchanging = false; // the code came back; the only thing that can still end the login early is cancel()
   let timer;
   const listener = createServer();
   const settle = result => {
@@ -326,6 +370,7 @@ export async function startLogin(options = {}) {
     const params = url.searchParams;
     // A request with the wrong state is not ours (or an attack): ignore it and keep waiting.
     if (!safeEqual(params.get('state'), state)) return reply(400, 'Unexpected request', 'This sign-in link is not valid. Return to Claude Code and try again.');
+    if (exchanging) return reply(409, 'Sign-in in progress', 'This sign-in is already being completed. Return to Claude Code.');
     // The server sends its public URL as `iss`, which may carry a trailing slash the origin does not.
     if (!safeEqual((params.get('iss') ?? '').replace(/\/+$/, ''), meta.issuer)) {
       reply(400, 'Sign-in rejected', 'The sign-in response came from an unexpected server.');
@@ -340,27 +385,40 @@ export async function startLogin(options = {}) {
       reply(400, 'Sign-in failed', 'The response had no authorization code.');
       return fail('Sign-in failed: no authorization code was returned.');
     }
+    exchanging = true;
+    clearTimeout(timer); // the exchange has its own limits, and logout can cancel it until it ends
+    let tokens;
     try {
       const json = await tokenRequest(
         meta,
         { grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirectUri, code_verifier: verifier, resource: meta.resource },
         { what: 'Sign-in', timeoutMs: REQUEST_TIMEOUT_MS },
       );
-      const tokens = parseTokens(json, { requireRefresh: true });
-      await updateState(current => ({
-        ...current,
-        ...tokens,
-        issuer: meta.issuer,
-        client_id: clientId,
-        generation: (current.generation ?? 0) + 1,
-        login_generation: (current.login_generation ?? 0) + 1,
-        connected_at: Date.now(),
-        signed_out_reason: undefined,
-        signed_out_at: undefined,
-      }));
+      tokens = parseTokens(json, { requireRefresh: true });
+      await updateState(current => {
+        // Checked under the lock: a logout that cancels after this waits for the lock and removes what we store.
+        if (settled) throw new OAuthError('Sign-in was cancelled.', { kind: 'cancelled' });
+        return {
+          ...current,
+          ...tokens,
+          issuer: meta.issuer,
+          client_id: clientId,
+          generation: (current.generation ?? 0) + 1,
+          login_generation: (current.login_generation ?? 0) + 1,
+          connected_at: Date.now(),
+          signed_out_reason: undefined,
+          signed_out_at: undefined,
+        };
+      });
+      if (settled) return reply(200, 'Sign-in cancelled', 'WisePPC was signed out in the meantime. You can close this tab.');
       reply(200, 'WisePPC connected', 'You are signed in. You can close this tab and return to Claude Code.');
       settle({ ok: true, message: 'Signed in to WisePPC.' });
     } catch (error) {
+      if (settled) {
+        reply(200, 'Sign-in cancelled', 'WisePPC was not connected. You can close this tab.');
+        if (tokens) await revokeConnection(meta, clientId, tokens.refresh_token); // received, never stored
+        return;
+      }
       reply(500, 'Sign-in failed', 'Return to Claude Code for details.');
       fail(error instanceof OAuthError ? error.message : 'Sign-in failed unexpectedly.');
     }
@@ -404,64 +462,63 @@ export async function startLogin(options = {}) {
  * the clock says it is still valid.
  *
  * Resolves { token, expiresAt, generation }. Throws SignedOutError when there is no sign-in (or it
- * just ended), and OAuthError for transient failures (the stored sign-in is kept in that case).
+ * just ended), and OAuthError or LockTimeoutError for transient failures (the stored sign-in is kept in
+ * that case). `storeOptions` go to withLock (waitMs, staleMs) and writeState (rename, wait).
  */
-export async function getAccessToken({ force401Token } = {}) {
-  const state = await currentState();
-  if (!isSignedIn(state)) throw new SignedOutError(state.signed_out_reason ?? 'not_signed_in');
+export async function getAccessToken({ force401Token, ...storeOptions } = {}) {
+  const state = await currentState(storeOptions);
+  if (!isSignedIn(state)) throw notSignedIn(state);
   const stale = force401Token ? state.access_token === force401Token : state.expires_at - Date.now() < REFRESH_MARGIN_MS;
   if (!stale) return view(state);
   try {
-    return await refreshOnce(force401Token);
+    return await refreshOnce(force401Token, storeOptions);
   } catch (error) {
-    // A transient failure must not break a token that still works.
-    if (!force401Token && error instanceof OAuthError && state.expires_at > Date.now()) return view(state);
+    // A transient failure, or a lock that could not be had, must not break a token that still works.
+    // Read again: the sign-in may have changed while we waited, and an earlier login's token is no use.
+    if (!(error instanceof OAuthError || error instanceof LockTimeoutError)) throw error;
+    const latest = unsavedOver(await readState());
+    if (isSignedIn(latest) && latest.access_token !== force401Token && latest.expires_at > Date.now()) return view(latest);
     throw error;
   }
 }
 
+const notSignedIn = state => new SignedOutError(otherServer(state) ? 'other_server' : state.signed_out_reason ?? 'not_signed_in');
+
 // A refresh whose result could not be written to disk (Windows kept oauth.json busy for the whole
 // retry window). The old refresh token on disk is already spent, so this process keeps using the new
 // tokens from memory, tries to persist them again on later calls, and reports the error in status.
-// It is dropped as soon as the file on disk is as new as it (a login, logout or write elsewhere wins).
+// It is dropped as soon as the file on disk is as new as it, is signed out, or holds another login.
 let unsaved = null; // { state, error }
 let lastPersistTry = 0;
 const PERSIST_RETRY_MS = 5000;
 
 /** oauth.json, unless this process holds a newer refresh that has not reached the disk yet. */
-async function currentState() {
+async function currentState(storeOptions) {
   const disk = await readState();
-  if (!unsaved) return disk;
-  if (unsaved.state.generation <= disk.generation) {
-    unsaved = null;
-    return disk;
-  }
-  if (Date.now() - lastPersistTry > PERSIST_RETRY_MS) await persistUnsaved();
+  if (unsavedOver(disk) === disk) return disk;
+  if (Date.now() - lastPersistTry > PERSIST_RETRY_MS) await persistUnsaved(storeOptions);
   return unsaved ? unsaved.state : readState();
 }
 
 /** Try once more, under the lock, to make the held-back tokens durable. Never throws. */
-async function persistUnsaved() {
+async function persistUnsaved(storeOptions) {
   lastPersistTry = Date.now();
   try {
     await withLock(async () => {
-      const held = unsaved;
-      if (!held) return;
-      if ((await readState()).generation >= held.state.generation) {
-        unsaved = null;
-        return;
-      }
-      await writeState(held.state);
+      const disk = await readState();
+      const held = unsavedOver(disk);
+      if (held === disk) return;
+      await writeState(held, process.env, storeOptions);
       unsaved = null;
-    }, { waitMs: 2000 });
+    }, { ...storeOptions, waitMs: 2000 });
   } catch (error) {
     if (unsaved) unsaved.error = error;
   }
 }
 
-/** Inside the lock: the held-back refresh replaces the disk state when it is newer. */
+/** The held-back refresh when it is newer than the disk state and continues the same login; else the disk state. */
 function unsavedOver(disk) {
-  if (unsaved && unsaved.state.generation > disk.generation) return unsaved.state;
+  if (unsaved && isSignedIn(disk) && unsaved.state.login_generation === disk.login_generation && unsaved.state.generation > disk.generation) return unsaved.state;
   unsaved = null;
   return disk;
 }
@@ -469,98 +526,151 @@ function unsavedOver(disk) {
 const view = state => ({ token: state.access_token, expiresAt: state.expires_at, generation: state.generation });
 
 const inflight = new Map(); // one refresh per process at a time
-function refreshOnce(force401Token) {
+function refreshOnce(force401Token, storeOptions) {
   const key = force401Token ?? '';
-  if (!inflight.has(key)) inflight.set(key, refreshLocked(force401Token).finally(() => inflight.delete(key)));
+  if (!inflight.has(key)) inflight.set(key, refreshLocked(force401Token, storeOptions).finally(() => inflight.delete(key)));
   return inflight.get(key);
 }
 
+let stopping = false; // set by finishRefresh(): no refresh is sent any more
+let rotating = null; // the refresh whose token is being spent: from its request until its result is stored
+
+/**
+ * Shutdown: send no new refresh, and wait for one already sent until its rotated token is stored, at most
+ * maxMs. Cut off in between, the new token would be lost and the user signed out. Never throws.
+ */
+export async function finishRefresh(maxMs = 5000) {
+  stopping = true;
+  if (!rotating) return;
+  let timer;
+  // The whole refresh, not just `rotating`, so that the lock is released too.
+  await Promise.race([Promise.allSettled([...inflight.values()]), new Promise(resolve => (timer = setTimeout(resolve, maxMs)))]);
+  clearTimeout(timer);
+}
+
 /** Steps 2-7 of the plan: take the lock, re-read, adopt a peer's refresh or send exactly one. */
-async function refreshLocked(force401Token) {
+async function refreshLocked(force401Token, storeOptions) {
   const config = serverConfig();
   const meta = await discover(config); // network, so before the lock is taken
   return withLock(async lock => {
     const state = unsavedOver(await readState());
-    if (!isSignedIn(state)) throw new SignedOutError(state.signed_out_reason ?? 'not_signed_in');
+    if (!isSignedIn(state)) throw notSignedIn(state);
     // Step 3: someone else may have refreshed while we waited. Never send a refresh token twice.
     const stillStale = force401Token ? state.access_token === force401Token : state.expires_at - Date.now() < REFRESH_MARGIN_MS;
     if (!stillStale) return view(state);
 
-    if (state.issuer !== meta.issuer || !state.client_id) throw new SignedOutError('invalid_client');
-    const form = { grant_type: 'refresh_token', refresh_token: state.refresh_token, client_id: state.client_id, resource: meta.resource };
-
-    let json;
-    for (let attempt = 0; ; attempt++) {
-      if (!(await lock.stillHeld())) throw new OAuthError('Lost the sign-in refresh lock; try again.', { kind: 'unavailable' });
-      try {
-        json = await tokenRequest(meta, form, { what: 'Refreshing the sign-in', timeoutMs: REFRESH_TIMEOUT_MS });
-        break;
-      } catch (error) {
-        if (error instanceof OAuthError && error.kind === 'invalid_grant') return signOutLocked(state, 'invalid_grant');
-        if (error instanceof OAuthError && error.kind === 'invalid_client') return signOutLocked(state, 'invalid_client', { forgetClient: true });
-        // Step 7: a network failure is retried once, whether the request was sent or not. If the
-        // server did process it, the retry is refused with invalid_grant and the user signs in again,
-        // which is the same outcome as losing the response.
-        if (error instanceof OAuthError && error.kind === 'network' && attempt === 0) {
-          await sleep(jitter(250, 500));
-          continue;
-        }
-        throw error;
-      }
-    }
-    let tokens;
+    if (!state.client_id) throw new SignedOutError('invalid_client');
+    rotating = rotate(lock, state, meta, storeOptions);
     try {
-      tokens = parseTokens(json, { requireRefresh: true });
-    } catch {
-      return signOutLocked(state, 'invalid_response'); // the old refresh token is spent; nothing to keep
+      return await rotating;
+    } finally {
+      rotating = null;
     }
-    // Step 5: write (temp, fsync, rename) before the lock is released, and bump the generation.
-    const next = { ...state, ...tokens, generation: state.generation + 1 };
-    try {
-      await writeState(next);
-      unsaved = null;
-    } catch (error) {
-      // The rotated refresh token exists only in memory now. Keep it (never fall back to the spent
-      // one on disk) and surface the failure through status instead of failing the request.
-      unsaved = { state: next, error };
-      lastPersistTry = Date.now();
-    }
-    return view(next);
-  });
+  }, storeOptions);
 }
 
-async function signOutLocked(state, reason, { forgetClient = false } = {}) {
+/** Spend the refresh token and store what it gives. Call under the lock. */
+async function rotate(lock, state, meta, storeOptions) {
+  const form = { grant_type: 'refresh_token', refresh_token: state.refresh_token, client_id: state.client_id, resource: meta.resource };
+
+  let json;
+  for (let attempt = 0; ; attempt++) {
+    if (!(await lock.stillHeld())) throw new OAuthError('Lost the sign-in refresh lock; try again.', { kind: 'unavailable' });
+    if (stopping) throw new OAuthError('WisePPC Live is shutting down.', { kind: 'unavailable' });
+    try {
+      json = await tokenRequest(meta, form, { what: 'Refreshing the sign-in', timeoutMs: REFRESH_TIMEOUT_MS });
+      break;
+    } catch (error) {
+      if (error instanceof OAuthError && error.kind === 'invalid_grant') return signOutLocked(state, 'invalid_grant', { storeOptions });
+      if (error instanceof OAuthError && error.kind === 'invalid_client') return signOutLocked(state, 'invalid_client', { forgetClient: true, storeOptions });
+      // Step 7: a network failure is retried once, whether the request was sent or not. If the
+      // server did process it, the retry is refused with invalid_grant and the user signs in again,
+      // which is the same outcome as losing the response.
+      if (error instanceof OAuthError && error.kind === 'network' && attempt === 0) {
+        await sleep(jitter(250, 500));
+        continue;
+      }
+      throw error;
+    }
+  }
+  let tokens;
+  try {
+    tokens = parseTokens(json, { requireRefresh: true });
+  } catch {
+    return signOutLocked(state, 'invalid_response', { storeOptions }); // the old refresh token is spent; nothing to keep
+  }
+  // Step 5: write (temp, fsync, rename) before the lock is released, and bump the generation.
+  const next = { ...state, ...tokens, generation: state.generation + 1 };
+  try {
+    await writeState(next, process.env, storeOptions);
+    unsaved = null;
+  } catch (error) {
+    // The rotated refresh token exists only in memory now. Keep it (never fall back to the spent
+    // one on disk) and surface the failure through status instead of failing the request.
+    unsaved = { state: next, error };
+    lastPersistTry = Date.now();
+  }
+  return view(next);
+}
+
+async function signOutLocked(state, reason, { forgetClient = false, storeOptions } = {}) {
   const next = { ...state, generation: state.generation + 1, signed_out_reason: reason, signed_out_at: Date.now() };
   for (const key of ['access_token', 'refresh_token', 'expires_at', 'connected_at']) delete next[key];
   if (forgetClient) delete next.client_id;
-  await writeState(next);
+  await writeState(next, process.env, storeOptions);
   throw new SignedOutError(reason);
 }
 
 // --- logout and status -------------------------------------------------------------------------
 
-/** Revoke the connection at the server (best effort) and delete the stored tokens. */
+/**
+ * Revoke the connection at the server (best effort) and delete the stored tokens. If the signed-out state
+ * cannot be written, oauth.json is deleted instead (its client registration too: the next login makes a new
+ * one). If that fails as well it throws a StoreError, so it never resolves while tokens are still on disk.
+ * A damaged oauth.json is replaced by a signed-out one (`damaged`). A sign-in that belongs to another server
+ * is neither revoked nor deleted (`otherServer` names it).
+ */
 export async function logout() {
   pendingLogin?.cancel();
   return withLock(async () => {
-    const state = await readState();
+    let state;
+    let damaged = false;
+    try {
+      state = unsavedOver(await readState());
+    } catch (error) {
+      if (!(error instanceof DamagedStateError)) throw error; // a symlink, no permission, ...: not ours to replace
+      damaged = true;
+      state = unsaved?.state ?? emptyState();
+    }
+    const other = otherServer(state);
+    if (other) return { wasSignedIn: false, revoked: false, otherServer: other };
     let revoked = false;
     if (state.refresh_token && state.client_id) {
       try {
-        const meta = await discover();
-        if (meta.revocation_endpoint) {
-          // Revoking the refresh token ends the whole connection, the access token included.
-          const result = await http(meta.revocation_endpoint, { method: 'POST', form: { token: state.refresh_token, client_id: state.client_id }, timeoutMs: 10_000 });
-          revoked = result.status === 200;
-        }
+        revoked = await revokeConnection(await discover(), state.client_id, state.refresh_token);
       } catch {
         // Offline or the server is down: still sign out locally.
       }
     }
     const next = { ...state, generation: state.generation + 1 };
     for (const key of ['access_token', 'refresh_token', 'expires_at', 'connected_at', 'signed_out_reason', 'signed_out_at']) delete next[key];
-    await writeState(next);
-    return { wasSignedIn: isSignedIn(state), revoked };
+    try {
+      await writeState(next);
+    } catch {
+      try {
+        await retryBusy(() => unlink(join(profileDir(), STATE_FILE)));
+      } catch (error) {
+        if (error.code !== 'ENOENT') {
+          throw new StoreError(
+            `Sign-out failed: the stored sign-in could not be deleted from this computer (${error.code}). ` +
+            (revoked ? 'The connection was revoked at WisePPC, so the stored sign-in no longer works. ' : 'The connection was not revoked at WisePPC either. ') +
+            `Make sure ${STATE_FILE} in the WisePPC profile folder can be changed, then run wiseppc_live_logout again.`,
+          );
+        }
+      }
+    }
+    unsaved = null;
+    return { wasSignedIn: isSignedIn(state), revoked, ...(damaged ? { damaged } : {}) };
   });
 }
 
@@ -573,6 +683,7 @@ export async function status() {
     profile: profileName(),
     server: serverConfig().origin,
     signedIn,
+    otherServer: otherServer(state) ?? undefined,
     clientRegistered: Boolean(state.client_id),
     accessTokenSecondsLeft: signedIn ? Math.max(0, secondsLeft) : undefined,
     generation: state.generation,
