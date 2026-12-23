@@ -43,7 +43,7 @@ const LOCAL_TOOLS = [
   {
     name: 'wiseppc_live_status',
     title: 'WisePPC Live status',
-    description: 'Show the state of the WisePPC Live connection: sign-in, and the event channel (idle reason, event types, seller marketplaces polled, last poll and error code). Reads local state only and never shows credentials.',
+    description: 'Show the state of the WisePPC Live connection: sign-in, and the event channel (idle reason, event types, seller marketplaces and Walmart accounts polled, last poll and error code). Reads local state only and never shows credentials.',
     inputSchema: noArguments,
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
@@ -74,7 +74,9 @@ function eventsLines(events) {
   const lines = [events.state === 'idle' ? `Events: idle, ${IDLE_REASONS[events.idleReason] ?? events.idleReason}` : `Events: ${events.state}`];
   lines.push(`Event types: ${events.grantedTypes.length > 0 ? events.grantedTypes.join(', ') : 'none'}`);
   lines.push(`Seller marketplaces polled: ${events.pairsPolled} of ${events.pairsTotal}${events.pairsBeyondLimit > 0 ? ` (at most 20 are polled; ${events.pairsBeyondLimit} not followed)` : ''}`);
-  lines.push(`Seller marketplace poll interval: about ${Math.round(events.pairIntervalMs / 1000)} s (rate-limit multiplier ${events.pairIntervalMultiplier}x)`);
+  const walmart = events.walmartAccountsTotal > 0;
+  if (walmart) lines.push(`Walmart accounts polled: ${events.walmartAccountsPolled} of ${events.walmartAccountsTotal}${events.walmartAccountsBeyondLimit > 0 ? ` (at most 20 are polled; ${events.walmartAccountsBeyondLimit} not followed)` : ''}`);
+  lines.push(`Seller marketplace ${walmart ? 'and Walmart account ' : ''}poll interval: about ${Math.round(events.pairIntervalMs / 1000)} s (rate-limit multiplier ${events.pairIntervalMultiplier}x)`);
   lines.push(`Mutations followed in this session: ${events.mutationsFollowed}`);
   lines.push(`Events delivered in this session: ${events.delivered}; last successful poll: ${time(events.lastPollAt)}`);
   if (events.lastError) lines.push(`Last event error: ${events.lastError.code} at ${time(events.lastError.at)}`);

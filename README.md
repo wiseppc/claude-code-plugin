@@ -47,9 +47,13 @@ Two plugins are available in the same marketplace. **Choose one; never install b
 - **`wiseppc`** (recommended for most people) uses Claude Code's built-in sign-in; see "Sign in".
 - **`wiseppc-live`** is installed *instead of* `wiseppc`. It runs a local Node.js server (**Node.js 20 or
   later** on your PATH) that signs in itself and pushes WisePPC events into your session as a channel:
-  approvals, rejections, completions, failures and comments for changes made in that session, plus listing
-  and catalog changes for the Amazon seller accounts the connection can read. No separate event permission
-  is needed.
+  approvals, rejections, completions, failures and comments for changes made in that session. Every session
+  also gets listing and catalog changes for the Amazon seller accounts the connection can read, and Walmart
+  events for the Walmart (US) accounts it can read: performance alerts, items unpublished or out of stock,
+  Buy Box changes and order cancellations. Up to 20 Amazon marketplaces and 20 Walmart accounts are followed.
+  No separate event permission is needed.
+  - Walmart limits: a newly connected Walmart seller gets only the urgent performance alert for now, and
+    return events do not arrive. Claude can read other Walmart events with `get_events`.
 
 ### wiseppc-live: sign in, channels and data
 
