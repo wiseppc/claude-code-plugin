@@ -1,8 +1,8 @@
 {
   "name": "wiseppc-live",
   "displayName": "WisePPC",
-  "version": "0.3.6",
-  "description": "Amazon Ads, Amazon Seller Central, eBay and Walmart (US) in Claude Code. Analyze campaigns, search terms, ASINs, listings, A+ content, Brand Store, Attribution, eBay Promoted Listings and Walmart items and orders, then submit bid, budget, campaign, listing and other changes through WisePPC, approved by a person or sent directly as your connection's permissions decide.",
+  "version": "0.3.7",
+  "description": "The WisePPC MCP plugin plus live event notifications in Claude Code when a queued change is approved, a listing changes or Walmart events arrive. Runs a small local helper; install instead of wiseppc, not alongside.",
   "author": {
     "name": "Crystal Logistics Corp / WisePPC",
     "url": "https://wiseppc.com"

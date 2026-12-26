@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7 - 2026-12-25
+
+- Updated the descriptions of both plugins and their marketplace entries. Tools, skills and the `wiseppc-live` server are unchanged.
+
 ## 0.3.6 - 2026-12-23
 
 - `wiseppc-live` events: Walmart events now arrive for the Walmart (US) accounts your connection can read: performance alerts, items unpublished or out of stock, Buy Box changes and order cancellations. Up to 20 Walmart accounts are followed, in addition to the 20 Amazon marketplaces. A newly connected Walmart seller gets only the urgent performance alert for now, and return events do not arrive. Claude can read other Walmart events with `get_events`. `wiseppc_live_status` shows the Walmart accounts too.
